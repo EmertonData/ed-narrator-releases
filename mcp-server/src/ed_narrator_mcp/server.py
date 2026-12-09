@@ -49,6 +49,8 @@ def _fail(r: httpx.Response) -> ToolError:
         d += f" {INSTALL_HINT}"
     elif r.status_code == 400 and "host" in d.lower():
         d += " Use ED_NARRATOR_URL with 127.0.0.1 or localhost."
+    elif r.status_code == 401:
+        d += " The app asks for its access token: set ED_NARRATOR_ACCESS_TOKEN to the value of its ED_ACCESS_TOKEN."
     elif r.status_code == 403:
         d += " (the app refused a cross-site request; this server sends no Origin header, so check for a proxy in between)"
     return ToolError(f"ED Narrator answered {r.status_code}: {d}")
@@ -68,6 +70,7 @@ def build_server(cfg: Config, transport: httpx.AsyncBaseTransport | None = None,
     def client() -> httpx.AsyncClient:
         # no redirects (one could point off the configured address); long read/write for uploading a big film and for streaming a result
         return httpx.AsyncClient(base_url=cfg.url, transport=transport, timeout=httpx.Timeout(600, connect=10), follow_redirects=False,
+                                 headers={"Authorization": f"Bearer {cfg.token}"} if cfg.token else None,      # redirects are off, so the token never follows one elsewhere
                                  trust_env=False)       # HTTP_PROXY / ALL_PROXY must never carry uploads away from the loopback address the guard checked
 
     async def api(method: str, path: str, **kw) -> httpx.Response:

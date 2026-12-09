@@ -346,3 +346,32 @@ async def test_wait_for_install_reports_done_and_failure(env):
 async def test_prompt_is_listed(env):
     mcp, *_ = env
     assert [p.name for p in await mcp.list_prompts()] == ["voice_over_a_film"]
+
+
+# ---------- the app's access token ----------
+def test_the_access_token_comes_from_its_own_variable(tmp_path):
+    assert load_config({"ED_NARRATOR_ACCESS_TOKEN": "  secret-token-0123456789  "}, cwd=tmp_path, home=tmp_path / "h").token == "secret-token-0123456789"
+    assert load_config({}, cwd=tmp_path, home=tmp_path / "h").token == ""
+
+
+@pytest.mark.asyncio
+async def test_the_token_is_sent_as_a_bearer_header_and_only_when_set(tmp_path):
+    seen = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.headers.get("authorization"))
+        return httpx.Response(200, json={"ok": True, "ffmpeg": True, "version": None, "job_ttl_hours": 24}) if req.url.path == "/api/health" else httpx.Response(200, json=[])
+    for token, want in (("secret-token-0123456789", "Bearer secret-token-0123456789"), ("", None)):
+        seen.clear()
+        mcp = build_server(Config("http://127.0.0.1:8090", tmp_path, (), token), transport=httpx.MockTransport(handler))
+        await call(mcp, "check_status")
+        assert seen and set(seen) == {want}
+
+
+@pytest.mark.asyncio
+async def test_a_401_says_which_variable_to_set_and_never_shows_the_token(tmp_path):
+    tok = "secret-token-0123456789"
+    mcp = build_server(Config("http://127.0.0.1:8090", tmp_path, (), ""), transport=httpx.MockTransport(lambda r: httpx.Response(401, json={"detail": "An access token is required."})))
+    with pytest.raises(Exception) as e:
+        await mcp.call_tool("list_voices", {})
+    assert "ED_NARRATOR_ACCESS_TOKEN" in str(e.value) and tok not in str(e.value)

@@ -24,6 +24,7 @@ class Config:
     url: str
     output_dir: Path
     input_dirs: tuple[Path, ...]
+    token: str = ""      # the app's ED_ACCESS_TOKEN, sent as a Bearer header; empty when the app is open
 
 
 def check_url(url: str, allow_remote: bool = False) -> str:
@@ -61,7 +62,7 @@ def load_config(env=os.environ, cwd: Path | None = None, home: Path | None = Non
     else:
         # fail closed: a GUI client often starts us in "/" or in the home folder, which would expose ssh keys and the like
         dirs = () if too_broad(cwd, home) else (cwd,)
-    return Config(url, (cwd / out).resolve(), dirs)
+    return Config(url, (cwd / out).resolve(), dirs, (env.get("ED_NARRATOR_ACCESS_TOKEN") or "").strip())
 
 
 def safe_input(path: str, cfg: Config, exts: tuple[str, ...], what: str) -> Path:

@@ -49,6 +49,8 @@ Defaults: 16:9 (also 9:16 and 1:1), intro and outro 3 s, the app's colour tokens
 | `list_installable` | `language?` | Piper voices and the engines Kokoro, Pocket TTS and Chatterbox with size, memory, `fits`, `installed`, `state` |
 | `install_voice_model` | `name` (`piper`, `kokoro`, `pocket`, `chatterbox`), `voice_id?`, `confirm?` | `install started`, `already installed`, or `needs_confirmation` with the size |
 | `wait_for_install` | `name`, `voice_id?`, `timeout_s?` (1 to 600) | `installed`, `state`, `error`, `next` |
+| `film_slots` | `film_path`, `scene_threshold?` (0.1 to 0.9), `words_per_second?` | `duration_s`, `scene_cuts_s`, `slots` (`start`, `end`, `max_words`), `advice` |
+| `save_script` | `name`, `cues` (`start`, `end`, `text`), `overwrite?` | `saved`, `cues`, `words`, `too_fast_cues`, `advice` |
 | `preview_script` | `script_path`, `duration_s?`, `film_path?` | cues, words, `too_long_count`, the flagged cues, `advice` |
 | `create_voiceover` | `film_path`, `script_path`, `voice`, `provider?`, `second_voice?`, `music_path?`, `quality?` (`standard`, `high`), `pronunciations?` | a job (`job_id`, status) |
 | `get_job` | `job_id` | status, stage, progress in cues, error in plain words |

@@ -36,7 +36,7 @@ flowchart TD
 flowchart LR
     C[Claude with the plugin] -->|stdio, started by uvx| M[ed-narrator connector]
     M -->|HTTP, loopback only| A[ED Narrator app<br/>127.0.0.1:18090, Docker 8090]
-    I[(Input folders<br/>ED_NARRATOR_INPUT_DIRS)] -->|film, script, music: read only| M
+    I[(Input folders<br/>ED_NARRATOR_INPUT_DIRS)] -->|film, script, music: read; a new .srt only from save_script| M
     M -->|voiced files| O[(Output folder<br/>ED_NARRATOR_OUTPUT_DIR)]
 ```
 

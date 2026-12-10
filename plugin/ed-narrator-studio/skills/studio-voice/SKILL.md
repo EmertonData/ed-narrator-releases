@@ -26,7 +26,9 @@ Azure voices need a key typed into the app's Settings by the user. You never han
 
 ## 2. The script
 
-Write an `.srt` in the **input folder**, timed against the **composed** film: if the intro lasts 3 s, the first cue starts after 3 s. A safe pace is 2.5 words per second at most. `scripts/srt-from-timeline.mjs` builds the skeleton from the scene timeline and warns on fast cues. `preview_script` with `film_path`. If cues are **too long**, show them and shorten only those lines (keep numbers and timings, keep the meaning, show the change), then preview again. Do not render with flagged lines unless the user says so. Say acronyms the way they are spoken with `pronunciations` (for example `{"CPK": "C P K"}`).
+**No script yet?** Write a **draft first**, do not interview the user. Use what is already known: the user's words, any brief or slide they gave, and the film itself (`film_slots(film_path)` for the length, the scene changes and the slots with the words that fit; look at a frame per scene with `scripts/contact-sheet.sh`). Write one cue per slot (never invent facts the user did not give or the film does not show), show it as a numbered draft and ask one question: what to change. Ask for the content and the idea only if there is nothing at all to go on. After the user's changes, `save_script(name, cues)` (it lists cues spoken too fast: shorten them and save again with `overwrite=true`) and go on to `preview_script`.
+
+Otherwise, write an `.srt` in the **input folder**, timed against the **composed** film: if the intro lasts 3 s, the first cue starts after 3 s. A safe pace is 2.5 words per second at most. `scripts/srt-from-timeline.mjs` builds the skeleton from the scene timeline and warns on fast cues. `preview_script` with `film_path`. If cues are **too long**, show them and shorten only those lines (keep numbers and timings, keep the meaning, show the change), then preview again. Do not render with flagged lines unless the user says so. Say acronyms the way they are spoken with `pronunciations` (for example `{"CPK": "C P K"}`).
 
 ## 3. Render, then check the mix
 

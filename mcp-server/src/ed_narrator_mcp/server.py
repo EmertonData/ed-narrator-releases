@@ -7,9 +7,11 @@ import asyncio
 import base64
 import hmac
 import logging
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import time
 from contextlib import ExitStack
@@ -30,7 +32,9 @@ DONE = ("done", "error", "cancelled")
 INSTALL_HINT = ("Call list_installable, then install_voice_model (a Piper voice is small); or open ED Narrator > Models. "
                 "Azure, OpenAI, ElevenLabs, Cartesia, Deepgram, Gemini and Fish Audio voices need a key added in the app's Settings; a custom OpenAI-compatible server needs its address and model there.")
 INSTRUCTIONS = ("Adds timed voice-over to a film through a running ED Narrator app. Typical order: check_status, list_voices, preview_script, "
-                "create_voiceover, wait_for_job (repeat until finished), download_result. Files are read only from the allow-listed input folders.")
+                "create_voiceover, wait_for_job (repeat until finished), download_result. With no script yet: film_slots, write the cues from the user's content and idea, save_script. Files are read only from the allow-listed input folders.")
+_WIN_DEVICES = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}   # names Windows maps to a device, whatever the extension
+
 
 
 def _detail(r: httpx.Response) -> str:
@@ -149,18 +153,24 @@ def build_server(cfg: Config, transport: httpx.AsyncBaseTransport | None = None,
             out["hint"] = "Truncated: add a language or provider filter."
         return out
 
+    def probe_seconds(film: Path) -> float | None:
+        if not shutil.which("ffprobe"):
+            return None
+        p = subprocess.run(["ffprobe", "-v", "error", "-protocol_whitelist", "file", "-show_entries", "format=duration", "-of", "csv=p=0", "-f", "mov,mp4,m4a,3gp,3g2,mj2", str(film)],
+                           capture_output=True, text=True, timeout=30)
+        try:
+            d = float(p.stdout.strip())
+        except ValueError:
+            return None
+        return d if 0 < d < 86400 and math.isfinite(d) else None      # a day is far beyond the app's own film limit; inf and nan are no length
+
     def duration_for(script_path, film_path, duration_s) -> float:
         if duration_s:
             return float(duration_s)
         if film_path:
-            film = guarded(safe_input, film_path, cfg, FILM_EXTS, "film")
-            if shutil.which("ffprobe"):
-                p = subprocess.run(["ffprobe", "-v", "error", "-protocol_whitelist", "file", "-show_entries", "format=duration", "-of", "csv=p=0", "-f", "mov,mp4,m4a,3gp,3g2,mj2", str(film)],
-                                   capture_output=True, text=True, timeout=30)
-                try:
-                    return float(p.stdout.strip())
-                except ValueError:
-                    pass
+            d = probe_seconds(guarded(safe_input, film_path, cfg, FILM_EXTS, "film"))
+            if d:
+                return d
         if script_path.suffix.lower() == ".srt":      # shortcut: last cue end + the app's 2 s tail; a script that needs the real film length must pass duration_s
             ends = re.findall(r"-->\s*(\d+):(\d+):(\d+)[,.](\d+)", script_path.read_text("utf-8-sig", errors="replace"))
             if ends:
@@ -180,6 +190,89 @@ def build_server(cfg: Config, transport: httpx.AsyncBaseTransport | None = None,
         return {"kind": d["kind"], "cues": len(cues), "words": d["words"], "duration_s": round(dur, 1), "last_cue_end_s": cues[-1]["end"] if cues else 0,
                 "too_long_count": len(tight), "too_long_cues": [{"i": c["i"], "start": c["start"], "end": c["end"], "text": c["text"][:120]} for c in tight[:20]],
                 "advice": "Shorten the listed cues or lengthen their slots." if tight else "Every cue fits its slot."}
+
+    @mcp.tool()
+    async def film_slots(film_path: str, scene_threshold: float = 0.3, words_per_second: float = 2.5) -> dict:
+        """First step of writing a script for a film: its length, where the picture changes, and the time slots a narration can fill.
+        Each slot says how many words fit at `words_per_second` (2.5 is a calm pace). Write one cue per slot from the user's content and idea, then call save_script.
+        `scene_threshold` (0.1 to 0.9) is how big a change counts as a new scene: lower finds more."""
+        film = guarded(safe_input, film_path, cfg, FILM_EXTS, "film")
+        if not 0.1 <= scene_threshold <= 0.9 or not 0.5 <= words_per_second <= 4:
+            raise ToolError("scene_threshold must be 0.1 to 0.9 and words_per_second 0.5 to 4.")
+        dur = probe_seconds(film)
+        if not dur:
+            raise ToolError("Could not read the film length: ffprobe is missing or the file is not a readable film.")
+        cuts: list[float] = []
+        if shutil.which("ffmpeg"):
+            # same hardening as every ffmpeg read of user data: named demuxer, file-only protocols
+            cmd = ["ffmpeg", "-v", "info", "-protocol_whitelist", "file", "-f", "mov,mp4,m4a,3gp,3g2,mj2", "-i", str(film), "-an",
+                   "-vf", f"select='gt(scene,{scene_threshold})',showinfo", "-f", "null", "-"]
+            try:
+                p = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=180)    # a long scan must not stall the other tools
+            except subprocess.TimeoutExpired:
+                raise ToolError("Scanning this film for scene changes took too long: raise scene_threshold, or cut the film shorter.") from None
+            cuts = [float(t) for t in re.findall(r"pts_time:([0-9.]+)", p.stderr)]
+        edges = [0.0]
+        for t in sorted(cuts):
+            if 1.0 <= t - edges[-1] and dur - t >= 1.0:      # a slot shorter than 1 s has no room for words
+                edges.append(t)
+        edges.append(dur)
+        slots = [{"start": round(a, 2), "end": round(b, 2), "max_words": max(0, int((b - a - 0.5) * words_per_second))} for a, b in zip(edges, edges[1:])]
+        cut = len(slots) > 40                                  # keep the answer short: the film is longer than the 40 slots listed
+        slots = slots[:40]
+        return {"duration_s": round(dur, 2), "scene_cuts_s": [round(t, 2) for t in edges[1:-1]][:39], "slots": slots, "words_per_second": words_per_second, "truncated": cut,
+                "advice": "Write one cue per slot (or skip a slot), at most max_words each, starting 0.3 s after the slot start. Then call save_script."
+                          + (" The film is longer than the slots listed (truncated): raise scene_threshold to get fewer, longer slots." if cut else "")}
+
+    @mcp.tool()
+    async def save_script(name: str, cues: list[dict], overwrite: bool = False) -> dict:
+        """Save the script you wrote as an .srt in the input folder, ready for preview_script and create_voiceover. `cues` is a list of
+        {"start": seconds, "end": seconds, "text": "..."} in order, without overlap. `name` is a plain file name (letters, digits, . _ -). It never replaces a file unless `overwrite` is true."""
+        base = re.sub(r"\.srt$", "", name.strip(), flags=re.I)
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,60}", base) or base.split(".")[0].lower() in _WIN_DEVICES:
+            raise ToolError("name must be a plain file name: letters, digits, dot, underscore or dash (up to 60), and not a reserved name such as nul or con.")
+        if not cfg.input_dirs:
+            raise ToolError("No input folder is allowed, so there is nowhere to save. Set ED_NARRATOR_INPUT_DIRS to your films folder.")
+        if not 1 <= len(cues) <= 200:
+            raise ToolError("Give between 1 and 200 cues.")
+        rows, prev = [], 0.0
+        for i, c in enumerate(cues, 1):
+            try:
+                a, b, text = float(c["start"]), float(c["end"]), re.sub(r"\s+", " ", str(c["text"])).strip()
+            except (KeyError, TypeError, ValueError):
+                raise ToolError(f"Cue {i} needs numeric start and end (seconds) and text.") from None
+            if not (0 <= a < b < 86400) or a < prev:
+                raise ToolError(f"Cue {i}: start and end must be in seconds, start before end, and not before the previous cue ended ({prev}).")
+            if not text or len(text) > 400 or any(ord(ch) < 32 for ch in text):
+                raise ToolError(f"Cue {i}: the text must be 1 to 400 characters, one paragraph.")
+            rows.append((a, b, text))
+            prev = b
+
+        def ts(x: float) -> str:
+            ms = round(x * 1000)
+            return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
+        dest = cfg.input_dirs[0] / f"{base}.srt"
+        # never follow a symlink in the input folder, and never replace a file between the check and the write
+        # O_NOFOLLOW does not exist on Windows: there the islink check below is the guard (a race is possible there, the folder is the user's own)
+        flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | (0 if overwrite else os.O_EXCL)       # no O_TRUNC: only a file that passes the checks below is emptied
+        if not hasattr(os, "O_NOFOLLOW") and dest.is_symlink():
+            raise ToolError(f"{dest.name} cannot be written here (it may be a link or a folder).")
+        try:
+            fd = os.open(dest, flags, 0o644)
+        except FileExistsError:
+            raise ToolError(f"{dest.name} already exists in the input folder. Pick another name or pass overwrite=true.") from None
+        except OSError:
+            raise ToolError(f"{dest.name} cannot be written here (it may be a link or a folder).") from None
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:    # a pipe, a device, or a hard link to a file elsewhere: never write through it
+            os.close(fd)
+            raise ToolError(f"{dest.name} cannot be written here (it is not a plain file).")
+        os.ftruncate(fd, 0)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("".join(f"{i}\n{ts(a)} --> {ts(b)}\n{t}\n\n" for i, (a, b, t) in enumerate(rows, 1)))
+        fast = [{"i": i, "words_per_s": round(len(t.split()) / (b - a), 1)} for i, (a, b, t) in enumerate(rows, 1) if len(t.split()) / (b - a) > 2.8]
+        return {"saved": str(dest), "cues": len(rows), "words": sum(len(t.split()) for _, _, t in rows), "too_fast_cues": fast,
+                "advice": "Shorten the listed cues, then save again with overwrite=true." if fast else "Now call preview_script, then create_voiceover."}
 
     @mcp.tool()
     async def create_voiceover(film_path: str, script_path: str, voice: str, provider: str = "", second_voice: str = "", provider_b: str = "", music_path: str = "",

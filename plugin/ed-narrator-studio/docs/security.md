@@ -15,7 +15,7 @@ The plugin runs on your machine with your files, through a connector to an app t
 - It never calls the app's settings, so it never sees or sets the Azure key.
 - It cannot remove voices or engines.
 - It cannot accept a licence for you: an engine that needs one is refused and sent to the app.
-- It cannot read outside your input folders or write outside the output folder.
+- It cannot read outside your input folders. It writes results only to the output folder; the one other write is `save_script`, which creates a plain `<name>.srt` in your first input folder and never replaces a file unless you say so.
 
 ## What the skills add, and their limit
 

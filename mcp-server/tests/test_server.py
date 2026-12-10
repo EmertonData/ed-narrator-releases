@@ -1,6 +1,9 @@
 """Offline tests: a fake ED Narrator behind httpx.MockTransport, temp folders, no network."""
 import json
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import httpx
@@ -267,7 +270,7 @@ async def test_no_tool_touches_credentials(env):
     mcp, app, inp, *_ = env
     names = {t.name for t in await mcp.list_tools()}
     assert names == {"check_status", "list_voices", "preview_script", "create_voiceover", "get_job", "wait_for_job", "download_result", "list_jobs", "delete_job",
-                     "list_installable", "install_voice_model", "wait_for_install"}
+                     "list_installable", "install_voice_model", "wait_for_install", "film_slots", "save_script"}
     for t in await mcp.list_tools():
         assert not re.search(r"setting|key|credential|secret", t.name + json.dumps(t.inputSchema), re.I), t.name
     out = json.dumps([await call(mcp, "get_job", job_id=JOB), await call(mcp, "list_jobs"), await call(mcp, "check_status")])
@@ -375,3 +378,155 @@ async def test_a_401_says_which_variable_to_set_and_never_shows_the_token(tmp_pa
     with pytest.raises(Exception) as e:
         await mcp.call_tool("list_voices", {})
     assert "ED_NARRATOR_ACCESS_TOKEN" in str(e.value) and tok not in str(e.value)
+
+
+# ---------- writing a script: film_slots and save_script ----------
+async def test_save_script_writes_a_valid_srt(env):
+    mcp, app, inp, *_ = env
+    r = await call(mcp, "save_script", name="pitch", cues=[{"start": 0.3, "end": 3, "text": "Meet it."}, {"start": 3.5, "end": 4, "text": "One two three four five six seven eight."}])
+    assert r["saved"] == str(inp.resolve() / "pitch.srt") and r["cues"] == 2 and r["words"] == 10
+    assert [c["i"] for c in r["too_fast_cues"]] == [2]
+    assert (inp / "pitch.srt").read_text().startswith("1\n00:00:00,300 --> 00:00:03,000\nMeet it.\n\n2\n00:00:03,500 --> 00:00:04,000\n")
+    assert not [c for c in app.calls if c.url.path.startswith("/api")], "writing a script needs no app"
+
+
+@pytest.mark.parametrize("name", ["../evil", "a/b", ".hidden", "", "x" * 80])
+async def test_save_script_refuses_bad_names(env, name):
+    mcp, _, inp, *_ = env
+    with pytest.raises(ToolError):
+        await mcp.call_tool("save_script", {"name": name, "cues": [{"start": 0, "end": 1, "text": "Hi."}]})
+    assert sorted(p.name for p in inp.iterdir()) == ["film.mp4", "music.mp3", "script.srt"]
+
+
+@pytest.mark.parametrize("cues", [[], [{"start": 2, "end": 1, "text": "Backwards."}], [{"start": 0, "end": 2, "text": "A."}, {"start": 1, "end": 3, "text": "Overlap."}],
+                                   [{"start": 0, "end": 1, "text": "   "}], [{"start": 0, "end": 1, "text": "x" * 401}], [{"start": "a", "end": 1, "text": "Hi."}], [{"start": 0, "end": 1}]])
+async def test_save_script_refuses_bad_cues(env, cues):
+    mcp, _, inp, *_ = env
+    with pytest.raises(ToolError):
+        await mcp.call_tool("save_script", {"name": "bad", "cues": cues})
+    assert not (inp / "bad.srt").exists()
+
+
+async def test_save_script_never_replaces_without_overwrite(env):
+    mcp, _, inp, *_ = env
+    with pytest.raises(ToolError, match="already exists"):
+        await mcp.call_tool("save_script", {"name": "script", "cues": [{"start": 0, "end": 1, "text": "New."}]})
+    assert "Hello there." in (inp / "script.srt").read_text()
+    await call(mcp, "save_script", name="script.srt", cues=[{"start": 0, "end": 1, "text": "New."}], overwrite=True)
+    assert "New." in (inp / "script.srt").read_text()
+
+
+async def test_film_slots_finds_the_scene_cuts(env, tmp_path):
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        pytest.skip("ffmpeg is not installed")
+    mcp, _, inp, *_ = env
+    # 3 s of black then 3 s of white: one cut at 3 s
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=black:s=64x64:d=3:r=10", "-f", "lavfi", "-i", "color=white:s=64x64:d=3:r=10",
+                    "-filter_complex", "[0][1]concat=n=2:v=1:a=0", "-pix_fmt", "yuv420p", str(inp / "two.mp4")], check=True)
+    r = await call(mcp, "film_slots", film_path=str(inp / "two.mp4"))
+    assert abs(r["duration_s"] - 6) < 0.3 and len(r["scene_cuts_s"]) == 1 and abs(r["scene_cuts_s"][0] - 3) < 0.3
+    assert [s["max_words"] for s in r["slots"]] == [int((s["end"] - s["start"] - 0.5) * 2.5) for s in r["slots"]]
+
+
+async def test_film_slots_guards(env, tmp_path):
+    mcp, _, inp, *_ = env
+    (tmp_path / "other.mp4").write_bytes(b"x")
+    with pytest.raises(ToolError):
+        await mcp.call_tool("film_slots", {"film_path": str(tmp_path / "other.mp4")})
+    with pytest.raises(ToolError):
+        await mcp.call_tool("film_slots", {"film_path": str(inp / "film.mp4"), "scene_threshold": 5})
+
+
+async def test_save_script_does_not_follow_a_symlink(env, tmp_path):
+    mcp, _, inp, *_ = env
+    target = tmp_path / "secret.txt"
+    target.write_text("keep me")
+    (inp / "link.srt").symlink_to(target)
+    for overwrite in (False, True):
+        with pytest.raises(ToolError):
+            await mcp.call_tool("save_script", {"name": "link", "cues": [{"start": 0, "end": 1, "text": "Hi."}], "overwrite": overwrite})
+    assert target.read_text() == "keep me"
+
+
+@pytest.mark.parametrize("name", ["nul", "CON", "com1.txt", "Aux.v2", "lpt9"])
+async def test_save_script_refuses_windows_device_names(env, name):
+    mcp, _, inp, *_ = env
+    with pytest.raises(ToolError, match="reserved"):
+        await mcp.call_tool("save_script", {"name": name, "cues": [{"start": 0, "end": 1, "text": "Hi."}]})
+
+
+@pytest.mark.parametrize("name,saved", [("a.SRT", "a.srt"), ("b.srt.srt", "b.srt.srt")])
+async def test_save_script_name_variants(env, name, saved):
+    mcp, _, inp, *_ = env
+    r = await call(mcp, "save_script", name=name, cues=[{"start": 0, "end": 1, "text": "Hi."}])
+    assert r["saved"] == str(inp.resolve() / saved)          # the .srt suffix is stripped once, in any case
+
+
+async def test_save_script_without_an_input_folder(tmp_path):
+    mcp = build_server(Config("http://127.0.0.1:8090", tmp_path, (), ""), transport=httpx.MockTransport(lambda r: httpx.Response(200, json={})))
+    with pytest.raises(ToolError, match="No input folder"):
+        await mcp.call_tool("save_script", {"name": "x", "cues": [{"start": 0, "end": 1, "text": "Hi."}]})
+
+
+async def test_save_script_never_writes_through_a_hard_link_or_a_pipe(env, tmp_path):
+    mcp, _, inp, *_ = env
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep me")
+    os.link(outside, inp / "hl.srt")
+    with pytest.raises(ToolError, match="plain file"):
+        await mcp.call_tool("save_script", {"name": "hl", "cues": [{"start": 0, "end": 1, "text": "Hi."}], "overwrite": True})
+    assert outside.read_text() == "keep me"                  # nothing was emptied or written
+    os.mkfifo(inp / "pipe.srt")
+    with pytest.raises(ToolError):                           # must fail fast, not wait for a reader
+        await mcp.call_tool("save_script", {"name": "pipe", "cues": [{"start": 0, "end": 1, "text": "Hi."}], "overwrite": True})
+
+
+def _fake_run(duration="10.0", cuts=(), timeout=False):
+    def run(cmd, **kw):
+        if cmd[0] == "ffprobe":
+            return subprocess.CompletedProcess(cmd, 0, stdout=duration + "\n", stderr="")
+        if timeout:
+            raise subprocess.TimeoutExpired(cmd, 180)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="".join(f"[Parsed_showinfo_1] n: 1 pts_time:{t} x\n" for t in cuts))
+    return run
+
+
+async def test_film_slots_fixed_values(env, monkeypatch):
+    mcp, _, inp, *_ = env
+    monkeypatch.setattr("ed_narrator_mcp.server.shutil.which", lambda n: "/usr/bin/" + n)
+    monkeypatch.setattr("ed_narrator_mcp.server.subprocess.run", _fake_run(cuts=(4.0, 8.5, 9.8)))
+    r = await call(mcp, "film_slots", film_path=str(inp / "film.mp4"))
+    assert r["scene_cuts_s"] == [4.0, 8.5] and r["truncated"] is False                     # 9.8 leaves under a second of room: dropped
+    assert [(s["start"], s["end"], s["max_words"]) for s in r["slots"]] == [(0.0, 4.0, 8), (4.0, 8.5, 10), (8.5, 10.0, 2)]
+
+
+async def test_film_slots_says_when_it_cut_the_list(env, monkeypatch):
+    mcp, _, inp, *_ = env
+    monkeypatch.setattr("ed_narrator_mcp.server.shutil.which", lambda n: "/usr/bin/" + n)
+    monkeypatch.setattr("ed_narrator_mcp.server.subprocess.run", _fake_run(duration="120.0", cuts=[2.0 * i for i in range(1, 59)]))
+    r = await call(mcp, "film_slots", film_path=str(inp / "film.mp4"))
+    assert len(r["slots"]) == 40 and r["truncated"] is True and "truncated" in r["advice"]
+
+
+async def test_film_slots_refuses_a_film_without_a_finite_length(env, monkeypatch):
+    mcp, _, inp, *_ = env
+    monkeypatch.setattr("ed_narrator_mcp.server.shutil.which", lambda n: "/usr/bin/" + n)
+    for bad in ("inf", "nan", "0", "-3", "1e9", "abc"):
+        monkeypatch.setattr("ed_narrator_mcp.server.subprocess.run", _fake_run(duration=bad))
+        with pytest.raises(ToolError, match="film length"):
+            await mcp.call_tool("film_slots", {"film_path": str(inp / "film.mp4")})
+
+
+async def test_film_slots_scan_timeout_is_a_tool_error(env, monkeypatch):
+    mcp, _, inp, *_ = env
+    monkeypatch.setattr("ed_narrator_mcp.server.shutil.which", lambda n: "/usr/bin/" + n)
+    monkeypatch.setattr("ed_narrator_mcp.server.subprocess.run", _fake_run(timeout=True))
+    with pytest.raises(ToolError, match="too long"):
+        await mcp.call_tool("film_slots", {"film_path": str(inp / "film.mp4")})
+
+
+@pytest.mark.parametrize("wps", [0.1, 9])
+async def test_film_slots_words_per_second_range(env, wps):
+    mcp, _, inp, *_ = env
+    with pytest.raises(ToolError):
+        await mcp.call_tool("film_slots", {"film_path": str(inp / "film.mp4"), "words_per_second": wps})

@@ -25,7 +25,7 @@ This repository hosts desktop installers and the public Claude Code and Cowork p
 |---|---|---|
 | **macOS** (Apple silicon: M1 and later) | [`ED-Narrator_1.15.0_aarch64.dmg`](https://github.com/EmertonData/ed-narrator-releases/releases/download/v1.15.0/ED-Narrator_1.15.0_aarch64.dmg) | available in v1.15.0 |
 | **macOS** (Intel) | none yet | not in v1.15.0 |
-| **Windows** | none yet | not in v1.15.0 |
+| **Windows** | [`ED-Narrator_1.15.0_x64-setup.exe`](https://github.com/EmertonData/ed-narrator-releases/releases/download/v1.15.0/ED-Narrator_1.15.0_x64-setup.exe) | available in v1.15.0 |
 | **Linux** | none yet | not in v1.15.0 |
 <!-- ed-narrator-download:end -->
 
